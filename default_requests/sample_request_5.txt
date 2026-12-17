@@ -1,0 +1,4 @@
+Fictional sample request 5
+Requested collaborator: Biostatistician 2
+Description:
+A fictional research team is designing a study of symptom recovery after outpatient care. The team will collect repeated questionnaire measurements and record time to recovery. It seeks help with longitudinal regression, missing outcomes, and uncertainty estimates.

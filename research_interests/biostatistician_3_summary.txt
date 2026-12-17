@@ -1,0 +1,3 @@
+Biostatistician 3
+
+Fictional profile focused on diagnostic accuracy, biomarker validation, prediction, and calibration.

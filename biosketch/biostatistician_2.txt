@@ -1,0 +1,3 @@
+NAME: Biostatistician 2
+A. Personal Statement
+Fictional profile focused on longitudinal regression, repeated symptom measurements, missing data, and time-to-event analysis.

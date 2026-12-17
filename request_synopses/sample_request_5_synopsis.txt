@@ -1,0 +1,7 @@
+Sample request 5 synopsis
+
+Project overview
+A fictional research team seeks help analyzing repeated symptom measurements and time to recovery after outpatient care.
+
+Statistical support requested
+Design the analysis, account for missing follow-up measurements, and report uncertainty.
