@@ -512,7 +512,8 @@ get_biostatistician <- function(request_corpus, document = "id", word = "word", 
 # ==== Improved CB Requests Analysis ===================================
 analyze_improved_cb_requests_shiny <- function(req_texts_df,
                                               bios_texts_df,
-                                              model = "snowflake-arctic-embed2:latest") {
+                                              model = "snowflake-arctic-embed2:latest",
+                                              embedding_cache = NULL) {
 
   # Validate input data
   if (is.null(req_texts_df) || nrow(req_texts_df) == 0) {
@@ -527,6 +528,7 @@ analyze_improved_cb_requests_shiny <- function(req_texts_df,
   improved_reqs <- data.frame(
     id = req_texts_df$id,
     text = req_texts_df$text,
+    bundled = req_texts_df$.bundled %||% FALSE,
     stringsAsFactors = FALSE
   )
 
@@ -557,6 +559,7 @@ analyze_improved_cb_requests_shiny <- function(req_texts_df,
     id = bios_texts_df$id,
     biostatistician = bios_texts_df$biostatistician,
     text = bios_texts_df$text,
+    bundled = bios_texts_df$.bundled %||% FALSE,
     stringsAsFactors = FALSE
   )
 
@@ -573,14 +576,18 @@ analyze_improved_cb_requests_shiny <- function(req_texts_df,
       text_vec = improved_reqs$text,
       doc_ids = improved_reqs$id,
       model = model,
-      strip_jira_header = FALSE
+      strip_jira_header = FALSE,
+      cache = embedding_cache,
+      bundled = improved_reqs$bundled
     )
 
     bio_emb <- llm_embed_texts(
       text_vec = bios_tbl$text,
       doc_ids = bios_tbl$id,
       model = model,
-      strip_jira_header = FALSE
+      strip_jira_header = FALSE,
+      cache = embedding_cache,
+      bundled = bios_tbl$bundled
     )
 
     # Calculate cosine similarity
@@ -739,9 +746,61 @@ embed_document_chunk <- function(text, model, document, chunk, allow_split = TRU
   list(list(vector = as.numeric(result), word_count = length(words)))
 }
 
+# Replacing an installed model tag invalidates its previously saved vectors.
+embedding_model_digest <- function(model) {
+  catalog <- tryCatch(ollamar::list_models(output = "jsonlist"), error = function(e) NULL)
+  for (entry in catalog$models) {
+    if (model %in% c(entry$name, entry$model) &&
+        is.character(entry$digest) && length(entry$digest) == 1L &&
+        !is.na(entry$digest) && nzchar(entry$digest)) {
+      return(entry$digest)
+    }
+  }
+  NULL
+}
+
+cached_document_embedding <- function(text, model, chunk_words, bundled, cache, compute) {
+  if (is.null(cache$model_digest)) return(compute())
+
+  key <- digest::digest(
+    list(schema = 1L, model = model, digest = cache$model_digest,
+         chunk_words = as.integer(chunk_words), text = enc2utf8(text)),
+    algo = "sha256"
+  )
+  if (!bundled) {
+    if (!exists(key, envir = cache$session, inherits = FALSE)) {
+      assign(key, compute(), envir = cache$session)
+    }
+    return(get(key, envir = cache$session, inherits = FALSE))
+  }
+
+  if (!nzchar(cache$directory)) return(compute())
+  path <- file.path(cache$directory, paste0(key, ".rds"))
+  if (file.exists(path)) {
+    vector <- tryCatch(suppressWarnings(readRDS(path)), error = function(e) NULL)
+    if (is.numeric(vector) && is.null(dim(vector)) && length(vector) &&
+        all(is.finite(vector)) && any(vector != 0)) return(vector)
+  }
+
+  vector <- compute()
+  # A cache write failure must not interrupt matching.
+  tryCatch({
+    suppressWarnings(dir.create(cache$directory, recursive = TRUE, mode = "0700"))
+    if (dir.exists(cache$directory)) {
+      temporary <- tempfile(".embedding-", tmpdir = cache$directory)
+      on.exit(unlink(temporary), add = TRUE)
+      saveRDS(vector, temporary)
+      suppressWarnings(file.rename(temporary, path))
+    }
+  }, error = function(e) NULL)
+  vector
+}
+
+
 llm_embed_texts <- function(text_vec, doc_ids = NULL, model = "snowflake-arctic-embed2:latest",
                            normalize = TRUE, strip_jira_header = TRUE,
-                           chunk_words = 300L) {
+                           chunk_words = 300L, cache = NULL,
+                           bundled = rep(FALSE, length(text_vec))) {
   if (!length(text_vec)) return(matrix(numeric(), 0, 0))
   if (!is.null(doc_ids) && length(doc_ids) != length(text_vec)) {
     stop("Document identifiers do not match the number of texts.")
@@ -763,30 +822,35 @@ llm_embed_texts <- function(text_vec, doc_ids = NULL, model = "snowflake-arctic-
   use_chunks <- model %in% chunked_models
   embeddings <- lapply(seq_along(clean_texts), function(i) {
     document <- if (is.null(doc_ids)) paste("document", i) else paste0("document '", doc_ids[i], "'")
-    chunks <- if (use_chunks) {
-      split_embedding_chunks(clean_texts[i], max_words = chunk_words)
-    } else {
-      clean_texts[i]
-    }
-    parts <- do.call(c, lapply(seq_along(chunks), function(chunk) {
-      embed_document_chunk(
-        chunks[chunk], model, document, as.character(chunk),
-        allow_split = use_chunks
-      )
-    }))
-    vectors <- lapply(parts, function(part) part$vector)
-    if (length(unique(lengths(vectors))) != 1L) {
-      stop("The model returned inconsistent chunk embedding sizes for ",
-           document, ".", call. = FALSE)
-    }
-    message("Embedded ", document, " using ", length(parts),
-            " chunk(s) with ", model, ".")
-    if (length(parts) == 1L) return(vectors[[1]])
+    cached_document_embedding(
+      clean_texts[i], model, chunk_words, isTRUE(bundled[i]), cache,
+      compute = function() {
+        chunks <- if (use_chunks) {
+          split_embedding_chunks(clean_texts[i], max_words = chunk_words)
+        } else {
+          clean_texts[i]
+        }
+        parts <- do.call(c, lapply(seq_along(chunks), function(chunk) {
+          embed_document_chunk(
+            chunks[chunk], model, document, as.character(chunk),
+            allow_split = use_chunks
+          )
+        }))
+        vectors <- lapply(parts, function(part) part$vector)
+        if (length(unique(lengths(vectors))) != 1L) {
+          stop("The model returned inconsistent chunk embedding sizes for ",
+               document, ".", call. = FALSE)
+        }
+        message("Embedded ", document, " using ", length(parts),
+                " chunk(s) with ", model, ".")
+        if (length(parts) == 1L) return(vectors[[1]])
 
-    # Weight by word count, including smaller pieces created by retries.
-    weights <- vapply(parts, function(part) part$word_count, integer(1))
-    chunk_matrix <- do.call(rbind, vectors)
-    colSums(sweep(chunk_matrix, 1, weights, "*")) / sum(weights)
+        # Weight by word count, including smaller pieces created by retries.
+        weights <- vapply(parts, function(part) part$word_count, integer(1))
+        chunk_matrix <- do.call(rbind, vectors)
+        colSums(sweep(chunk_matrix, 1, weights, "*")) / sum(weights)
+      }
+    )
   })
   if (length(unique(lengths(embeddings))) != 1L) {
     stop("The model returned inconsistent embedding sizes. Matching was stopped.")
@@ -1772,6 +1836,7 @@ server <- function(input, output, session) {
   })
 
   req_texts <- reactive({
+    input$run_btn # Reread selected files on every run.
     default_tbl <- tibble::tibble(id = character(), text = character(), path = character())
     if (isTRUE(input$use_default_requests)) {
       idx <- default_request_index()
@@ -1790,10 +1855,11 @@ server <- function(input, output, session) {
       upload_tbl <- .read_request_files(upload_files)
     }
 
-    dplyr::bind_rows(default_tbl, upload_tbl) |>
+    dplyr::bind_rows(dplyr::mutate(default_tbl, .bundled = TRUE),
+                     dplyr::mutate(upload_tbl, .bundled = FALSE)) |>
       dplyr::distinct(id, .keep_all = TRUE) |>
       dplyr::filter(nzchar(text)) |>
-      dplyr::select(id, text)
+      dplyr::select(id, text, .bundled)
   })
 
   # ---- Default biosketch folder "./biosketch" ----
@@ -1944,6 +2010,7 @@ server <- function(input, output, session) {
   })
 
   bios_texts_combined <- reactive({
+    input$run_btn # Reread selected files on every run.
     default_tbl <- tibble::tibble(
       id = character(), biostatistician = character(), text = character(),
       path = character(), filename = character()
@@ -1958,7 +2025,8 @@ server <- function(input, output, session) {
       }
     }
     uploads_tbl <- bios_texts_upload()
-    dplyr::bind_rows(default_tbl, uploads_tbl) |>
+    dplyr::bind_rows(dplyr::mutate(default_tbl, .bundled = TRUE),
+                     dplyr::mutate(uploads_tbl, .bundled = FALSE)) |>
       dplyr::filter(nzchar(text)) |>
       dplyr::mutate(.filename_key = tolower(basename(filename))) |>
       dplyr::distinct(.filename_key, .keep_all = TRUE) |>
@@ -2211,6 +2279,7 @@ server <- function(input, output, session) {
   }
 
   # ================= Improved CB Analysis =================
+  session_embeddings <- new.env(parent = emptyenv())
   improved_cb_results <- eventReactive(input$run_btn, {
     req(input$text_engine == "improved_cb")
     req_tbl <- req_texts()
@@ -2225,7 +2294,13 @@ server <- function(input, output, session) {
       results <- analyze_improved_cb_requests_shiny(
         req_texts_df = req_tbl,
         bios_texts_df = bio_tbl,
-        model = input$improved_embedding_model
+        model = input$improved_embedding_model,
+        embedding_cache = list(
+          model_digest = embedding_model_digest(input$improved_embedding_model),
+          directory = Sys.getenv("AID_EMBEDDING_CACHE_DIR",
+                                  unset = tools::R_user_dir("AID", "cache")),
+          session = session_embeddings
+        )
       )
 
       incProgress(1, detail = "Analysis complete!")
